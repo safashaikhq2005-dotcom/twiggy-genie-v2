@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: docker
+    plan: free
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REQUIRE_POSTGRES
+        value: "true"
+      - key: PG_POOL_MIN
+        value: "2"
+      - key: PG_POOL_MAX
+        value: "20"
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_API_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: AZURE_SPEECH_KEY
+        sync: false
+      - key: AZURE_SPEECH_REGION
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CHROMA_PERSIST_DIR
+        value: /app/chroma_db
+      - key: TWIGGY_DATA_DIR
+        value: /app/data
+      - key: TWIGGY_DB_PATH
+        value: /app/twiggy.db
+    healthCheckPath: /api/health

@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.git/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+chroma_db/
+.pytest_cache/
+*.zip
