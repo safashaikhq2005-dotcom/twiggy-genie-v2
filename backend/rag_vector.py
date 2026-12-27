@@ -30,14 +30,22 @@ import hashlib
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 EMBEDDING_DIM = 128
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+
+_EMBED_CLIENT_CACHE: Dict[str, Any] = {}
 
 
 def _tokenize(text: str) -> List[str]:
     return [t for t in TOKEN_RE.findall((text or "").lower()) if len(t) > 1]
 
 
-def embed_text_dense(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
-    """Deterministic L2-normalized dense signed feature-hashing embedding (unigrams + bigrams + char trigrams)."""
+def _l2_normalize(vec: List[float]) -> List[float]:
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [round(float(v) / norm, 6) for v in vec]
+
+
+def _embed_hash_dense(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    """Deterministic L2-normalized dense signed feature-hashing fallback (unigrams + bigrams + char trigrams)."""
     vec = [0.0] * dim
     toks = _tokenize(text)
     feats: List[Tuple[str, float]] = [(f"u:{t}", 1.5) for t in toks]
@@ -54,8 +62,99 @@ def embed_text_dense(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
         bucket = h % dim
         sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
         vec[bucket] += sign * weight
-    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-    return [round(v / norm, 6) for v in vec]
+    return _l2_normalize(vec)
+
+
+def _active_embedding_provider() -> str:
+    mode = os.environ.get("EMBEDDING_PROVIDER", "auto").strip().lower()
+    if mode in ("hash", "fallback", "offline"):
+        return "hash"
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if mode in ("gemini", "auto") and api_key:
+        return "gemini"
+    return "hash"
+
+
+def _get_embedding_model() -> str:
+    return os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip() or DEFAULT_EMBEDDING_MODEL
+
+
+def get_embedding_backend_info() -> Dict[str, Any]:
+    provider = _active_embedding_provider()
+    return {
+        "provider": provider,
+        "model": _get_embedding_model() if provider == "gemini" else "blake2b_feature_hash",
+        "dimension": EMBEDDING_DIM,
+        "fallback": "blake2b_feature_hash",
+    }
+
+
+def _get_gemini_client() -> Optional[Any]:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    cached = _EMBED_CLIENT_CACHE.get(api_key)
+    if cached is not None:
+        return cached
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=api_key)
+        _EMBED_CLIENT_CACHE[api_key] = client
+        return client
+    except Exception:
+        return None
+
+
+def _embed_gemini_batch(
+    texts: List[str],
+    dim: int = EMBEDDING_DIM,
+    task_type: str = "RETRIEVAL_DOCUMENT",
+) -> Optional[List[List[float]]]:
+    """Generate L2-normalized real semantic embeddings via Gemini API (MRL output_dimensionality=dim)."""
+    if not texts or _active_embedding_provider() != "gemini":
+        return None
+    client = _get_gemini_client()
+    if client is None:
+        return None
+    try:
+        from google.genai import types  # type: ignore
+
+        config = types.EmbedContentConfig(output_dimensionality=dim, task_type=task_type)
+        resp = client.models.embed_content(
+            model=_get_embedding_model(),
+            contents=texts,
+            config=config,
+        )
+        embeddings = getattr(resp, "embeddings", None) or []
+        if len(embeddings) != len(texts):
+            return None
+        out: List[List[float]] = []
+        for emb in embeddings:
+            vals = list(getattr(emb, "values", None) or [])
+            if len(vals) != dim:
+                return None
+            out.append(_l2_normalize(vals))
+        return out
+    except Exception:
+        return None
+
+
+def embed_text_dense(
+    text: str,
+    dim: int = EMBEDDING_DIM,
+    task_type: str = "RETRIEVAL_QUERY",
+) -> List[float]:
+    """
+    Generate an L2-normalized dense vector of length `dim` (default 128 for Neon pgvector compatibility).
+    Uses Gemini semantic embeddings when GEMINI_API_KEY is configured and available,
+    falling back cleanly to deterministic blake2b feature-hashing otherwise.
+    """
+    if text and _active_embedding_provider() == "gemini":
+        batch = _embed_gemini_batch([text], dim=dim, task_type=task_type)
+        if batch and len(batch) == 1:
+            return batch[0]
+    return _embed_hash_dense(text, dim=dim)
 
 
 class TwiggyRAGVectorStore:
@@ -356,22 +455,42 @@ class TwiggyRAGVectorStore:
             )
         return out
 
-    def export_dish_embedding_rows(self) -> List[Tuple[str, str, str]]:
-        """Export dense L2-normalized vector(128) JSON rows for PostgreSQL pgvector / SQLite dish_embeddings table."""
+    def export_dish_embedding_rows(self, batch_size: int = 64) -> List[Tuple[str, str, str]]:
+        """
+        Export dense L2-normalized vector(128) JSON rows for Neon PostgreSQL pgvector (`dish_embeddings`).
+        Uses batched Gemini semantic embeddings when configured, falling back cleanly per batch to
+        deterministic blake2b feature-hashing if the API is unavailable or disabled.
+        """
         import json
+
+        dish_docs = [doc for doc in self.docs if doc.get("kind") == "dish"]
         out: List[Tuple[str, str, str]] = []
-        for doc in self.docs:
-            if doc.get("kind") != "dish":
-                continue
-            dense_vec = embed_text_dense(doc["text"])
-            out.append((doc["entity_id"], doc["text"], json.dumps(dense_vec)))
+        step = max(1, min(batch_size, 100))
+        use_gemini = _active_embedding_provider() == "gemini"
+
+        for i in range(0, len(dish_docs), step):
+            chunk = dish_docs[i : i + step]
+            texts = [c["text"] for c in chunk]
+            vectors = (
+                _embed_gemini_batch(texts, dim=EMBEDDING_DIM, task_type="RETRIEVAL_DOCUMENT")
+                if use_gemini
+                else None
+            )
+            if vectors is None:
+                vectors = [_embed_hash_dense(t, dim=EMBEDDING_DIM) for t in texts]
+            for doc, vec in zip(chunk, vectors):
+                out.append((doc["entity_id"], doc["text"], json.dumps(vec)))
         return out
 
     def get_stats(self) -> Dict[str, Any]:
+        emb_info = get_embedding_backend_info()
         return {
             "vector_backend": self.backend,
             "persist_dir": self.persist_dir,
             "embedding_dim": EMBEDDING_DIM,
+            "embedding_provider": emb_info["provider"],
+            "embedding_model": emb_info["model"],
+            "embedding_fallback": emb_info["fallback"],
             "total_chunks": len(self.docs),
             "restaurant_chunks": sum(1 for d in self.docs if d["kind"] == "restaurant"),
             "dish_chunks": sum(1 for d in self.docs if d["kind"] == "dish"),

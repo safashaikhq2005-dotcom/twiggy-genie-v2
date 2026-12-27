@@ -258,6 +258,113 @@ class _DualRow(dict):
         return super().__getitem__(key)
 
 
+class _Pg8000CursorAdapter:
+    """Cursor wrapper for pure-Python pg8000.dbapi returning _DualRow objects."""
+    def __init__(self, cur) -> None:
+        self._cur = cur
+        self._cols = [d[0] for d in (cur.description or [])]
+
+    @property
+    def rowcount(self) -> int:
+        return int(getattr(self._cur, "rowcount", -1))
+
+    def _wrap_row(self, row):
+        if row is None:
+            return None
+        return _DualRow(dict(zip(self._cols, row)))
+
+    def fetchone(self):
+        return self._wrap_row(self._cur.fetchone())
+
+    def fetchall(self):
+        return [self._wrap_row(r) for r in self._cur.fetchall()]
+
+
+def _pg8000_connect(dsn: str):
+    import ssl
+    import urllib.parse as _urlparse
+    import pg8000.dbapi as _pg8000  # type: ignore
+
+    if dsn.startswith("postgres://"):
+        dsn = "postgresql://" + dsn[len("postgres://"):]
+    p = _urlparse.urlparse(dsn)
+    qs = _urlparse.parse_qs(p.query)
+    sslmode = (qs.get("sslmode") or ["require"])[0].lower()
+    ssl_ctx = None if sslmode == "disable" else ssl.create_default_context()
+    return _pg8000.connect(
+        user=_urlparse.unquote(p.username or ""),
+        password=_urlparse.unquote(p.password or ""),
+        host=p.hostname or "localhost",
+        port=int(p.port or 5432),
+        database=(p.path or "/").lstrip("/") or "postgres",
+        ssl_context=ssl_ctx,
+        timeout=30,
+    )
+
+
+class _Pg8000ConnAdapter:
+    """Pure-Python pg8000 fallback adapter used when psycopg2 native DLL is blocked on Windows."""
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._conn = _pg8000_connect(dsn)
+        self._conn.autocommit = False
+
+    def __enter__(self) -> "_Pg8000ConnAdapter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        finally:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def execute(self, sql: str, params: Tuple[Any, ...] | List[Any] = ()):
+        pg_sql = sql.replace("?", "%s")
+        cur = self._conn.cursor()
+        if params:
+            cur.execute(pg_sql, tuple(params))
+        else:
+            cur.execute(pg_sql)
+        return _Pg8000CursorAdapter(cur)
+
+    def executescript(self, script: str) -> None:
+        cur = self._conn.cursor()
+        for stmt in script.split(";"):
+            stmt = stmt.strip()
+            if not stmt or stmt.upper().startswith("PRAGMA"):
+                continue
+            pg_stmt = stmt.replace("REAL", "DOUBLE PRECISION")
+            cur.execute(pg_stmt)
+
+
+_PG_DRIVER_CACHE: Optional[str] = None
+
+
+def _select_pg_driver() -> str:
+    """Prefer psycopg2 (Linux/Render); fall back to pure-Python pg8000 when psycopg2 DLL is blocked."""
+    global _PG_DRIVER_CACHE
+    if _PG_DRIVER_CACHE is not None:
+        return _PG_DRIVER_CACHE
+    try:
+        import psycopg2  # noqa: F401
+        from psycopg2 import pool as _pg_pool  # noqa: F401
+        _PG_DRIVER_CACHE = "psycopg2"
+    except ImportError:
+        try:
+            import pg8000.dbapi  # noqa: F401
+            _PG_DRIVER_CACHE = "pg8000"
+            print("[TwiggyDB] psycopg2 unavailable (or DLL blocked); using pure-Python pg8000 for PostgreSQL.", flush=True)
+        except ImportError:
+            _PG_DRIVER_CACHE = "psycopg2"
+    return _PG_DRIVER_CACHE
+
+
 class _SqliteConnAdapter:
     """SQLite connection wrapper that commits/rolls back AND closes on exit (prevents Windows WinError 32 locks)."""
     def __init__(self, conn: sqlite3.Connection) -> None:
@@ -303,6 +410,8 @@ class TwiggyDB:
 
     def _conn(self) -> Any:
         if self.engine == "postgresql":
+            if _select_pg_driver() == "pg8000":
+                return _Pg8000ConnAdapter(self.database_url)
             return _PgConnAdapter(self.database_url)
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row

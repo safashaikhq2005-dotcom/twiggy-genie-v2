@@ -1042,9 +1042,22 @@ def get_group_order(code: str) -> Dict[str, Any]:
     }
 
 
+_GROUP_SUBSCRIBERS: Dict[str, List[asyncio.Queue]] = {}
+
+
+def _publish_group_event(code: str, payload: Dict[str, Any]) -> None:
+    """Broadcast a live cart update to all connected SSE subscribers for a group order."""
+    queues = _GROUP_SUBSCRIBERS.get(code.upper()) or []
+    for q in list(queues):
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+
 @app.post("/api/group/{code}/items")
 def add_group_order_item(code: str, req: GroupItemRequest) -> Dict[str, Any]:
-    """Add a dish to the shared group cart using existing add_to_cart guardrails."""
+    """Add a dish to the shared group cart using existing add_to_cart guardrails and broadcast live."""
     session, owner = _get_group_or_404(code)
     res = execute_tool(db, owner, "add_to_cart", {"dish_id": req.dish_id, "quantity": req.quantity})
     if not res.get("ok"):
@@ -1052,11 +1065,53 @@ def add_group_order_item(code: str, req: GroupItemRequest) -> Dict[str, Any]:
             status_code=400,
             detail=res.get("message") or res.get("error") or "Could not add item to group cart.",
         )
-    return {
+    payload = {
         "ok": True,
         "code": session["code"],
         "cart": res.get("cart") or db.get_cart(owner),
+        "updated_at": time.time(),
     }
+    _publish_group_event(session["code"], payload)
+    return payload
+
+
+@app.get("/api/group/{code}/stream")
+async def stream_group_order(code: str, request: Request) -> StreamingResponse:
+    """Live Server-Sent Events stream for instant multi-user /api/group cart updates (no polling loop)."""
+    session, owner = _get_group_or_404(code)
+    group_code = session["code"].upper()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+    _GROUP_SUBSCRIBERS.setdefault(group_code, []).append(queue)
+
+    async def event_gen():
+        try:
+            initial = {
+                "event": "group_state",
+                "code": group_code,
+                "cart": db.get_cart(owner),
+                "updated_at": time.time(),
+            }
+            yield f"event: group_state\ndata: {json.dumps(initial)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    update = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"event: group_update\ndata: {json.dumps(update)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            subs = _GROUP_SUBSCRIBERS.get(group_code)
+            if subs and queue in subs:
+                subs.remove(queue)
+                if not subs:
+                    _GROUP_SUBSCRIBERS.pop(group_code, None)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # --- React/Vite UI Bundle Compatibility Routes & Static Assets ---
