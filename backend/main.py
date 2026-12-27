@@ -893,13 +893,14 @@ async def voice_speak(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     """
-    3-tier automatic TTS fallback chain:
-    1. Sarvam AI (Bulbul V4 Flash) — primary when SARVAM_API_KEY is set (en-IN, hi-IN, pa-IN)
-    2. Azure Speech (Free F0) — automatic fallback when AZURE_SPEECH_KEY + AZURE_SPEECH_REGION are set
-    3. Returns HTTP 503 so frontend seamlessly falls back to browser speechSynthesis
+    4-tier automatic TTS fallback chain:
+    1. ElevenLabs (ELEVENLABS_API_KEY)
+    2. Cartesia (CARTESIA_API_KEY + CARTESIA_VOICE_ID)
+    3. Deepgram Aura (DEEPGRAM_API_KEY)
+    4. Free Microsoft Edge neural TTS (edge-tts — no API key)
+    5. Returns HTTP 503 so frontend seamlessly falls back to browser speechSynthesis
     """
     import httpx
-    from xml.sax.saxutils import escape as xml_escape
 
     clean_text = _strip_markdown_for_tts(req.text)
     if not clean_text:
@@ -908,67 +909,108 @@ async def voice_speak(
     xml_lang, azure_voice_name = _pick_azure_voice(clean_text, req.language)
     errors: List[str] = []
 
-    # --- Tier 1: Sarvam AI (Bulbul V4 Flash) for Indian languages (en-IN, hi-IN, pa-IN) ---
-    sarvam_key = os.environ.get("SARVAM_API_KEY", "").strip()
-    if sarvam_key and xml_lang in ("en-IN", "hi-IN", "pa-IN"):
-        sarvam_speaker = "aparna_hi_customer" if xml_lang in ("hi-IN", "pa-IN") else "simran_en_customer"
+    # --- Tier 1: ElevenLabs ---
+    eleven_key = (
+        os.environ.get("ELEVENLABS_API_KEY")
+        or os.environ.get("elevanlabs_api_key")
+        or ""
+    ).strip()
+    eleven_voice_id = (os.environ.get("ELEVENLABS_VOICE_ID") or "21m00Tcm4TlvDq8ikWAM").strip()
+    if eleven_key:
         try:
             async with httpx.AsyncClient(timeout=18.0) as client:
-                s_resp = await client.post(
-                    "https://api.sarvam.ai/text-to-speech/stream",
+                e_resp = await client.post(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{eleven_voice_id}",
                     headers={
-                        "api-subscription-key": sarvam_key,
+                        "xi-api-key": eleven_key,
+                        "Accept": "audio/mpeg",
                         "Content-Type": "application/json",
                     },
                     json={
                         "text": clean_text,
-                        "language_code": xml_lang,
-                        "model": "bulbul:v4-flash",
-                        "speaker": sarvam_speaker,
-                        "output_audio_codec": "mp3",
-                        "output_audio_bitrate": "64k",
+                        "model_id": os.environ.get("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2"),
                     },
                 )
-            if s_resp.status_code == 200 and s_resp.content:
+            if e_resp.status_code == 200 and e_resp.content:
                 return StreamingResponse(
-                    iter([s_resp.content]),
+                    iter([e_resp.content]),
                     media_type="audio/mpeg",
-                    headers={"X-TTS-Provider": "sarvam", "X-Voice-Name": sarvam_speaker},
+                    headers={"X-TTS-Provider": "elevenlabs", "X-Voice-Name": eleven_voice_id},
                 )
-            errors.append(f"Sarvam HTTP {s_resp.status_code}")
+            errors.append(f"ElevenLabs HTTP {e_resp.status_code}")
         except Exception as exc:
-            errors.append(f"Sarvam error: {exc}")
+            errors.append(f"ElevenLabs error: {exc}")
 
-    # --- Tier 2: Azure Speech (Free F0) ---
-    azure_key = os.environ.get("AZURE_SPEECH_KEY", "").strip()
-    azure_region = os.environ.get("AZURE_SPEECH_REGION", "").strip()
-    if azure_key and azure_region:
-        ssml = (
-            f"<speak version='1.0' xml:lang='{xml_lang}'>"
-            f"<voice name='{azure_voice_name}'>{xml_escape(clean_text)}</voice>"
-            f"</speak>"
-        )
-        url = f"https://{azure_region}.tts.speech.microsoft.com/cognitiveservices/v1"
-        headers = {
-            "Ocp-Apim-Subscription-Key": azure_key,
-            "Content-Type": "application/ssml+xml",
-            "X-Microsoft-OutputFormat": "audio-16khz-32kbitrate-mono-mp3",
-            "User-Agent": "twiggy-genie-tts",
-        }
+    # --- Tier 2: Cartesia ---
+    cartesia_key = (
+        os.environ.get("CARTESIA_API_KEY")
+        or os.environ.get("cartesia_api_key")
+        or ""
+    ).strip()
+    cartesia_voice_id = (
+        os.environ.get("CARTESIA_VOICE_ID")
+        or "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"
+    ).strip()
+    if cartesia_key:
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(url, headers=headers, content=ssml.encode("utf-8"))
-            if resp.status_code == 200 and resp.content:
-                return StreamingResponse(
-                    iter([resp.content]),
-                    media_type="audio/mpeg",
-                    headers={"X-TTS-Provider": "azure", "X-Voice-Name": azure_voice_name},
+            async with httpx.AsyncClient(timeout=18.0) as client:
+                c_resp = await client.post(
+                    "https://api.cartesia.ai/tts/bytes",
+                    headers={
+                        "X-API-Key": cartesia_key,
+                        "Cartesia-Version": "2024-06-10",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model_id": os.environ.get("CARTESIA_MODEL_ID", "sonic-2"),
+                        "transcript": clean_text,
+                        "voice": {"mode": "id", "id": cartesia_voice_id},
+                        "output_format": {
+                            "container": "mp3",
+                            "encoding": "mp3",
+                            "sample_rate": 24000,
+                        },
+                    },
                 )
-            errors.append(f"Azure HTTP {resp.status_code}")
+            if c_resp.status_code == 200 and c_resp.content:
+                return StreamingResponse(
+                    iter([c_resp.content]),
+                    media_type="audio/mpeg",
+                    headers={"X-TTS-Provider": "cartesia", "X-Voice-Name": cartesia_voice_id},
+                )
+            errors.append(f"Cartesia HTTP {c_resp.status_code}")
         except Exception as exc:
-            errors.append(f"Azure error: {exc}")
+            errors.append(f"Cartesia error: {exc}")
 
-    # --- Tier 3: Free Microsoft Edge neural TTS (edge-tts — no API key, no card) ---
+    # --- Tier 3: Deepgram Aura ---
+    deepgram_key = (
+        os.environ.get("DEEPGRAM_API_KEY")
+        or os.environ.get("deepgram_api_key")
+        or ""
+    ).strip()
+    deepgram_model = (os.environ.get("DEEPGRAM_TTS_MODEL") or "aura-asteria-en").strip()
+    if deepgram_key:
+        try:
+            async with httpx.AsyncClient(timeout=18.0) as client:
+                d_resp = await client.post(
+                    f"https://api.deepgram.com/v1/speak?model={deepgram_model}",
+                    headers={
+                        "Authorization": f"Token {deepgram_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"text": clean_text},
+                )
+            if d_resp.status_code == 200 and d_resp.content:
+                return StreamingResponse(
+                    iter([d_resp.content]),
+                    media_type="audio/mpeg",
+                    headers={"X-TTS-Provider": "deepgram", "X-Voice-Name": deepgram_model},
+                )
+            errors.append(f"Deepgram HTTP {d_resp.status_code}")
+        except Exception as exc:
+            errors.append(f"Deepgram error: {exc}")
+
+    # --- Tier 4: Free Microsoft Edge neural TTS (edge-tts — no API key) ---
     try:
         import edge_tts
 
@@ -987,7 +1029,7 @@ async def voice_speak(
     except Exception as exc:
         errors.append(f"edge-tts error: {exc}")
 
-    # --- Tier 4: Frontend automatically falls back to browser speechSynthesis ---
+    # --- Final fallback: Frontend uses browser speechSynthesis ---
     detail = "No server TTS provider available; falling back to browser speechSynthesis."
     if errors:
         detail = f"{detail} ({'; '.join(errors)})"

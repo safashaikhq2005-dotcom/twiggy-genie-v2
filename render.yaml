@@ -28,6 +28,14 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: CARTESIA_API_KEY
+        sync: false
+      - key: CARTESIA_VOICE_ID
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
       - key: CHROMA_PERSIST_DIR
         value: /app/chroma_db
       - key: TWIGGY_DATA_DIR
