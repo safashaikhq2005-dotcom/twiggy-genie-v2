@@ -66,7 +66,7 @@ def _embed_hash_dense(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
 
 
 def _active_embedding_provider() -> str:
-    mode = os.environ.get("EMBEDDING_PROVIDER", "auto").strip().lower()
+    mode = os.environ.get("EMBEDDING_PROVIDER", "hash").strip().lower()
     if mode in ("hash", "fallback", "offline"):
         return "hash"
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
