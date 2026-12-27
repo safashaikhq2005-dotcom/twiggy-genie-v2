@@ -1078,3 +1078,13 @@ if _ASSETS_DIR.exists():
     app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="frontend_assets")
 if _IMG_DIR.exists():
     app.mount("/img", StaticFiles(directory=str(_IMG_DIR)), name="frontend_img")
+
+
+@app.get("/{full_path:path}")
+def serve_spa_fallback(full_path: str) -> Any:
+    """Serve frontend/index.html for client-side React/Vite routes (never intercepting /api, /mcp, /assets, or /img)."""
+    if full_path.startswith(("api/", "mcp", "assets/", "img/")):
+        raise HTTPException(status_code=404, detail="Not found.")
+    if FRONTEND_FILE.exists():
+        return FileResponse(str(FRONTEND_FILE))
+    raise HTTPException(status_code=404, detail="Frontend not found.")

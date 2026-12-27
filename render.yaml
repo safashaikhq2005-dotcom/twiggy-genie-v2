@@ -12,6 +12,8 @@ services:
         value: "2"
       - key: PG_POOL_MAX
         value: "20"
+      - key: REDIS_URL
+        sync: false
       - key: CF_ACCOUNT_ID
         sync: false
       - key: CF_API_TOKEN
